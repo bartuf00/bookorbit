@@ -822,7 +822,7 @@ export class ScannerRepository {
         .set({ orphaned: true, orphanedHash: file.fileHash })
         .where(and(eq(koreaderDeviceProgress.bookFileId, id), eq(koreaderDeviceProgress.orphaned, false)));
     }
-    await deleteBookFilesWithHashInvalidation(this.db, eq(bookFiles.id, id));
+    await this.db.transaction((tx) => deleteBookFilesWithHashInvalidation(tx, eq(bookFiles.id, id), { keepReadingSessions: true }));
   }
 
   async findBookFileWithContextByIno(ino: bigint, libraryId?: number) {
@@ -1048,6 +1048,7 @@ export class ScannerRepository {
           lockedFields: bookMetadata.lockedFields,
           subtitle: bookMetadata.subtitle,
           publisher: bookMetadata.publisher,
+          editionName: bookMetadata.editionName,
           pageCount: bookMetadata.pageCount,
           isbn13: bookMetadata.isbn13,
           hardcoverId: bookMetadata.hardcoverId,

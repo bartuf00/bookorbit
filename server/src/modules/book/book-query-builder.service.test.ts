@@ -11,6 +11,8 @@ vi.mock('drizzle-orm', () => {
   return {
     and: vi.fn((...clauses: unknown[]) => ({ type: 'and', clauses })),
     or: vi.fn((...clauses: unknown[]) => ({ type: 'or', clauses })),
+    arrayOverlaps: vi.fn((column: unknown, values: unknown[]) => ({ type: 'arrayOverlaps', column, values })),
+    arrayContains: vi.fn((column: unknown, values: unknown[]) => ({ type: 'arrayContains', column, values })),
     eq: vi.fn((left: unknown, right: unknown) => ({ type: 'eq', left, right })),
     ne: vi.fn((left: unknown, right: unknown) => ({ type: 'ne', left, right })),
     gt: vi.fn((left: unknown, right: unknown) => ({ type: 'gt', left, right })),
@@ -147,6 +149,7 @@ const USER_CTX = { accessibleLibraryIds: [1] as number[], userId: 10 };
 function buildValueFor(operator: RuleOperator, field: RuleField): { value?: unknown; valueTo?: unknown } {
   const numericFields: RuleField[] = [
     'publishedYear',
+    'originalPublishedYear',
     'seriesIndex',
     'pageCount',
     'fileSize',
@@ -169,6 +172,7 @@ function buildValueFor(operator: RuleOperator, field: RuleField): { value?: unkn
     case 'isLocked':
     case 'isUnlocked':
     case 'isUpNext':
+    case 'hasGaps':
     case 'isTrue':
     case 'isFalse':
       return {};
@@ -476,11 +480,10 @@ describe('BookQueryBuilder', () => {
 
     const result = builder.buildOrderBy([{ field: 'seriesIndex', dir: 'desc' }]);
 
-    expect(result).toHaveLength(4);
-    expect(raw).toHaveBeenCalledTimes(3);
-    expect(raw).toHaveBeenNthCalledWith(1, 'DESC');
-    expect(raw).toHaveBeenNthCalledWith(2, 'DESC');
-    expect(raw).toHaveBeenNthCalledWith(3, 'DESC');
+    // Unit rank, run, number, literal tie break, then the series name.
+    expect(result).toHaveLength(6);
+    expect(raw).toHaveBeenCalledTimes(5);
+    for (const call of [1, 2, 3, 4, 5]) expect(raw).toHaveBeenNthCalledWith(call, 'DESC');
   });
 
   it('falls back to default order when runtime direction is invalid', () => {
@@ -1073,6 +1076,17 @@ describe('numericRuleToSql (via pageCount and publishedYear)', () => {
     const { builder } = makeBuilder();
     const where = builder.buildWhere(wrapRule({ type: 'rule', field: 'publishedYear', operator: 'notEq', value: 2001 }) as never, BASE_CTX) as any;
     expect(getRuleSql(where)).toMatchObject({ type: 'ne' });
+  });
+
+  it.each([
+    ['gte', 'gte'],
+    ['isEmpty', 'isNull'],
+  ] as const)('originalPublishedYear %s reads its own column, not the published year', (operator, type) => {
+    const { builder } = makeBuilder();
+    const where = builder.buildWhere(wrapRule({ type: 'rule', field: 'originalPublishedYear', operator, value: 1950 }) as never, BASE_CTX) as any;
+    const clause = getRuleSql(where);
+    expect(clause).toMatchObject({ type });
+    expect(collectColumnNames(clause)).toEqual(['original_published_year']);
   });
 
   it('filters file size through the selected primary file', () => {
@@ -2081,6 +2095,46 @@ describe('seriesStatusRuleToSql', () => {
     );
   });
 
+  it('hasGaps keeps books whose series the shared gap expression flags, with no user needed', () => {
+    const { builder } = makeBuilder();
+    const where = builder.buildWhere(wrapRule({ type: 'rule', field: 'seriesStatus', operator: 'hasGaps' }) as never, BASE_CTX) as any;
+    const text = collectSqlText(getRuleSql(where)).join(' ').replaceAll(/\s+/g, ' ').toLowerCase();
+
+    expect(text).toContain(' in ( select ');
+    expect(text).toContain('group by');
+    expect(text).toContain('having');
+    expect(text).toContain("~ '^[0-9]{1,9}$'");
+    expect(text).toContain('between 1 and');
+  });
+
+  it('hasGaps judges a series over the libraries and content filters the query may see', () => {
+    const { builder } = makeBuilder();
+    const contentFilters = { ...EMPTY_CONTENT_FILTER_RULES, excludeTagIds: [7] };
+    const where = builder.buildWhere(wrapRule({ type: 'rule', field: 'seriesStatus', operator: 'hasGaps' }) as never, {
+      accessibleLibraryIds: [1, 2],
+      implicitLibraryId: 2,
+      contentFilters,
+    }) as any;
+
+    // Shape: and(libraryScope, implicitLibrary, and(ruleSql), ...contentFilters)
+    const rule = where.clauses[2].clauses[0];
+    const scope = (rule.values as any[]).find((value) => value?.type === 'and');
+    expect(scope.clauses[0]).toMatchObject({ type: 'inArray', right: [1, 2] });
+    expect(scope.clauses[0].left).toBe(books.libraryId);
+    expect(scope.clauses[1]).toMatchObject({ type: 'eq', right: 2 });
+    expect(scope.clauses[1].left).toBe(books.libraryId);
+    expect(scope.clauses).toHaveLength(3);
+  });
+
+  it('hasGaps leaves content filters out of the gap scope when the query has none', () => {
+    const { builder } = makeBuilder();
+    const where = builder.buildWhere(wrapRule({ type: 'rule', field: 'seriesStatus', operator: 'hasGaps' }) as never, BASE_CTX) as any;
+    const scope = (getRuleSql(where).values as any[]).find((value) => value?.type === 'and');
+
+    expect(scope.clauses).toHaveLength(1);
+    expect(scope.clauses[0]).toMatchObject({ type: 'inArray', right: [1] });
+  });
+
   it('rejects an invalid operator for seriesStatus', () => {
     const { builder } = makeBuilder();
     expect(() => builder.buildWhere(wrapRule({ type: 'rule', field: 'seriesStatus', operator: 'isFinished' }) as never, USER_CTX)).toThrow(
@@ -2215,13 +2269,9 @@ describe('BookQueryBuilder.buildCollapseOrderBy', () => {
     expect(result).toContain('DESC NULLS LAST');
   });
 
-  it('generates user-scoped subquery for lastReadAt', () => {
+  it('orders lastReadAt on the joined last-read row set, not a per-row subquery', () => {
     const result = collapseOrderBy([{ field: 'lastReadAt', dir: 'asc' }], 7);
-    expect(result).toContain('rs.user_id = $1 AND rs.book_id = r.id');
-    expect(result).toContain('bf.book_id = r.id AND rp.user_id = $2');
-    expect(result).toContain('ASC NULLS LAST');
-    expect(result).toContain('SELECT max(rp.last_read_at)');
-    expect(result).not.toContain('max(rp.updated_at)');
+    expect(result).toBe('book_last_read.last_read_at ASC NULLS LAST, r.id ASC');
   });
 
   it('generates user-scoped subquery for finishedAt', () => {
@@ -2245,6 +2295,10 @@ describe('BookQueryBuilder.buildCollapseOrderBy', () => {
 
   it('generates publishedYear sort', () => {
     expect(collapseOrderBy([{ field: 'publishedYear', dir: 'asc' }], 1)).toBe('published_year ASC NULLS LAST, r.id ASC');
+  });
+
+  it('generates originalPublishedYear sort', () => {
+    expect(collapseOrderBy([{ field: 'originalPublishedYear', dir: 'desc' }], 1)).toBe('original_published_year DESC NULLS LAST, r.id ASC');
   });
 
   it('generates publishedDate sort with year fallback', () => {

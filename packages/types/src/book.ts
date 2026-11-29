@@ -7,6 +7,7 @@ import type { CustomMetadataBookValue } from "./custom-metadata";
 import type { CoverAspectRatio } from "./library";
 import { DEFAULT_FORMAT_PRIORITY } from "./library";
 import type { SeriesIndex } from "./series-index";
+import type { SeriesUnit } from "./series-unit";
 import type { EpubMediaOverlayCapability } from "./epub";
 import { READ_ALONG_FORMAT_PRIORITY } from "./format-priority";
 
@@ -197,6 +198,13 @@ export type BookSeriesMembership = {
   seriesId: number;
   seriesName: string;
   seriesIndex: SeriesIndex | null;
+  /** Volume, chapter or issue; null when unclassified. Absent from servers without `series-units`. */
+  unit?: SeriesUnit | null;
+  /**
+   * The volume a chapter or issue belongs to, its run, read from its file or folder name. Absent from
+   * servers without `series-units`; editable on servers with `series-runs`.
+   */
+  volumeIndex?: SeriesIndex | null;
   displayOrder: number;
   /** Series-level, shared by every book in the series and by every user. */
   expectedBookCount: number | null;
@@ -213,6 +221,13 @@ export type BookCard = {
   seriesId?: number | null;
   seriesName: string | null;
   seriesIndex: SeriesIndex | null;
+  /**
+   * The unit of the position in `seriesIndex`: the primary series, or the series a series page lists.
+   * Absent from servers without `series-units`.
+   */
+  seriesUnit?: SeriesUnit | null;
+  /** The run of a chapter or issue in `seriesIndex`'s series. Absent from servers without `series-runs`. */
+  seriesVolumeIndex?: SeriesIndex | null;
   seriesMemberships?: BookSeriesMembership[];
   files: BookFileRef[];
   publishedDate: string | null;
@@ -231,6 +246,8 @@ export type BookCard = {
   lockedFields: BookMetadataLockField[];
   subtitle: string | null;
   publisher: string | null;
+  /** The edition's own name, such as "Full Cast". Sent by servers with `book-editions`. */
+  editionName?: string | null;
   pageCount: number | null;
   isbn13: string | null;
   hardcoverId?: string | null;
@@ -371,6 +388,7 @@ export type BookDetail = {
   customMetadata: CustomMetadataBookValue[];
   lockedFields: BookMetadataLockField[];
   collections: { id: number; name: string }[];
+  libraryReadOnly?: boolean;
   fileWriteStatus?: BookFileWriteStatus;
   /** Other books shown as this one, only those the viewer can see. Sent only by servers with `book-links`. */
   linkedBooks?: import("./book-link").LinkedBookSummary[];
@@ -378,6 +396,12 @@ export type BookDetail = {
   linkGroupId?: number | null;
   /** This book is its link group's main book. False when it is not linked. Absent from older servers. */
   linkIsLead?: boolean;
+  /** This book drawn like its `linkedBooks`, to list it among them. Null when it is not linked; absent from servers without `book-editions`. */
+  linkSelf?: import("./book-link").LinkedBookSummary | null;
+  /** What sets this edition apart: "Full Cast", "25th Anniversary". Sent, null when unset, by servers with `book-editions`. */
+  editionName?: string | null;
+  /** The work's first publication year, which this edition's `publishedYear` may be later than. Sent like `editionName`. */
+  originalPublishedYear?: number | null;
 };
 
 export type BookCoverSlot = {
@@ -404,6 +428,7 @@ export type BookMetadataRefreshPreviewFields = {
   publisher?: string | null;
   publishedDate?: string | null;
   publishedYear?: number | null;
+  originalPublishedYear?: number | null;
   language?: string | null;
   pageCount?: number | null;
   seriesName?: string | null;

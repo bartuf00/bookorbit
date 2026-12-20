@@ -36,15 +36,9 @@ import { isDateKey, resolveTimeZone, toDateKeyInTimeZone } from '../../common/ut
 import { excludeAudioOnlyBooks } from '../../common/utils/audio-only-book-sql.utils';
 import { buildContentFilterClauses } from '../../common/utils/content-filter-sql.utils';
 import { accentInsensitiveIlike, buildSearchPattern, escapeLikePattern } from '../../common/utils/accent-insensitive-search.utils';
-import {
-  compareSeriesIndexSql,
-  seriesIndexSortKey,
-  seriesIndexSortKeySql,
-  seriesOrderRankSql,
-  seriesVolumeSortKey,
-  seriesVolumeSortKeySql,
-} from '../../common/utils/series-index-sql.utils';
+import { compareSeriesIndexSql, seriesIndexSortKey, seriesIndexOrderBySql, seriesVolumeSortKey } from '../../common/utils/series-index-sql.utils';
 import { seriesUnitRank } from '../../common/utils/series-unit.utils';
+import { postgresTimeZone } from '../../db/postgres-timezone';
 import * as schema from '../../db/schema';
 import { activeCoverSlotSql, coverMediaSql } from '../book-cover-store/book-cover-store.repository';
 import {
@@ -85,6 +79,7 @@ import {
 type Db = NodePgDatabase<typeof schema>;
 
 const INTEGER_MAX = 2_147_483_647;
+const TRIGRAM_TERM = /[\p{L}\p{N}]{3}/u;
 
 /**
  * A rule value compared with an integer column. Postgres types a bare parameter from the integer it
@@ -122,6 +117,7 @@ export class BookQueryBuilder {
       implicitLibraryId?: number;
       userId?: number;
       q?: string;
+      matchAllTerms?: boolean;
       timeZone?: string;
       contentFilters?: ContentFilterRules;
     },
@@ -149,9 +145,10 @@ export class BookQueryBuilder {
       );
     }
 
-    if (ctx.q?.trim()) {
+    const q = ctx.q?.trim();
+    if (q) {
       const searchLibraryIds = ctx.implicitLibraryId === undefined ? ctx.accessibleLibraryIds : [ctx.implicitLibraryId];
-      clauses.push(this.buildQuickSearch(ctx.q.trim(), searchLibraryIds));
+      clauses.push(ctx.matchAllTerms ? this.buildAllTermsSearch(q, searchLibraryIds) : this.buildQuickSearch(q, searchLibraryIds));
     }
 
     if (ctx.contentFilters) {
@@ -162,10 +159,30 @@ export class BookQueryBuilder {
   }
 
   buildQuickSearch(q: string, libraryIds: number[]): SQL {
-    const pattern = buildSearchPattern(q);
     // Unanchored patterns without a run of three word characters can scan the entire trigram index.
-    const useTrigramSearch = /[\p{L}\p{N}]{3}/u.test(q);
+    return this.buildSearchPredicate(buildSearchPattern(q), libraryIds, TRIGRAM_TERM.test(q));
+  }
 
+  private buildAllTermsSearch(q: string, libraryIds: number[]): SQL {
+    const terms = [...new Set(q.split(/\s+/))];
+    if (terms.length === 1) return this.buildQuickSearch(q, libraryIds);
+
+    // Use one likely selective, indexable term to narrow the candidates. Checking the rest through
+    // one correlated predicate keeps the query plan bounded even when a search contains many words.
+    const byLength = terms.toSorted((a, b) => b.length - a.length);
+    const anchor = byLength.find((term) => TRIGRAM_TERM.test(term)) ?? byLength[0];
+    const remaining = terms.filter((term) => term !== anchor).map(buildSearchPattern);
+    const termMatches = this.buildSearchPredicate(sql`search_terms.pattern`, libraryIds, false);
+    return and(
+      this.buildQuickSearch(anchor, libraryIds),
+      sql`not exists (
+        select 1 from unnest(${sql.param(remaining)}::text[]) as search_terms(pattern)
+        where (${termMatches}) is not true
+      )`,
+    )!;
+  }
+
+  private buildSearchPredicate(pattern: string | SQL, libraryIds: number[], useTrigramSearch: boolean): SQL {
     const metadataPredicates = [
       accentInsensitiveIlike(bookMetadata.title, pattern),
       accentInsensitiveIlike(bookMetadata.subtitle, pattern),
@@ -1008,7 +1025,7 @@ export class BookQueryBuilder {
         if (days! < 0) throw new BadRequestException(`Operator '${operator}' requires a non-negative value`);
         const wholeDays = Math.floor(days!);
         const shiftDays = wholeDays > 0 ? wholeDays - 1 : 0;
-        return sql`${dateExpr} >= (timezone(${timeZone}, now())::date - ${shiftDays}::int)`;
+        return sql`${dateExpr} >= (timezone(${postgresTimeZone(timeZone)}, now())::date - ${shiftDays}::int)`;
       }
       case 'moreThanAgo': {
         const days = typeof value === 'string' ? Number(value) : value;
@@ -1016,7 +1033,7 @@ export class BookQueryBuilder {
         if (days! < 0) throw new BadRequestException(`Operator '${operator}' requires a non-negative value`);
         const wholeDays = Math.floor(days!);
         const shiftDays = wholeDays > 0 ? wholeDays - 1 : 0;
-        return sql`${dateExpr} < (timezone(${timeZone}, now())::date - ${shiftDays}::int)`;
+        return sql`${dateExpr} < (timezone(${postgresTimeZone(timeZone)}, now())::date - ${shiftDays}::int)`;
       }
       case 'isEmpty':
         return sql`${dateExpr} is null`;
@@ -1061,7 +1078,7 @@ export class BookQueryBuilder {
         if (days! < 0) throw new BadRequestException(`Operator '${operator}' requires a non-negative value`);
         const wholeDays = Math.floor(days!);
         const shiftDays = wholeDays > 0 ? wholeDays - 1 : 0;
-        return sql`${dateExpr} >= (timezone(${timeZone}, now())::date - ${shiftDays}::int)`;
+        return sql`${dateExpr} >= (timezone(${postgresTimeZone(timeZone)}, now())::date - ${shiftDays}::int)`;
       }
       case 'moreThanAgo': {
         const days = typeof value === 'string' ? Number(value) : value;
@@ -1069,7 +1086,7 @@ export class BookQueryBuilder {
         if (days! < 0) throw new BadRequestException(`Operator '${operator}' requires a non-negative value`);
         const wholeDays = Math.floor(days!);
         const shiftDays = wholeDays > 0 ? wholeDays - 1 : 0;
-        return sql`${dateExpr} < (timezone(${timeZone}, now())::date - ${shiftDays}::int)`;
+        return sql`${dateExpr} < (timezone(${postgresTimeZone(timeZone)}, now())::date - ${shiftDays}::int)`;
       }
       default:
         throw new BadRequestException(`Invalid operator '${operator}' for ${fieldLabel} field`);
@@ -1078,7 +1095,7 @@ export class BookQueryBuilder {
 
   private readStatusDateExpr(field: 'startedAt' | 'finishedAt', userId: number, timeZone: string): SQL {
     const column = field === 'startedAt' ? userBookStatus.startedAt : userBookStatus.finishedAt;
-    return sql`(SELECT (${column} AT TIME ZONE ${timeZone})::date FROM ${userBookStatus} WHERE ${userBookStatus.bookId} = ${books.id} AND ${userBookStatus.userId} = ${userId})`;
+    return sql`(SELECT (${column} AT TIME ZONE ${postgresTimeZone(timeZone)})::date FROM ${userBookStatus} WHERE ${userBookStatus.bookId} = ${books.id} AND ${userBookStatus.userId} = ${userId})`;
   }
 
   private parseDateKey(value: string | number | undefined, operator: string, key: 'value' | 'valueTo', timeZone: string): string {
@@ -1247,6 +1264,7 @@ export class BookQueryBuilder {
           case when ${isCompleted} then true else false end as is_completed
         from ${books} b
         inner join ${bookMetadata} m on m.book_id = b.id
+        inner join ${bookSeries} bs on bs.id = m.series_id and bs.kind = 'books'
         left join ${bookFiles} bf on bf.id = b.primary_file_id
         left join ${readingProgress} rp on rp.book_file_id = bf.id and rp.user_id = ${userId}
         left join ${audiobookProgress} ab on ab.book_id = b.id and ab.user_id = ${userId}
@@ -1462,7 +1480,7 @@ export class BookQueryBuilder {
   }
 
   static buildCollapseOrderBy(sort: SortSpec[], userId: number, customFieldTypes?: CustomMetadataFieldTypeMap, context?: BookSortContext): SQL {
-    if (sort.length === 0) return sql`sort_title ASC NULLS LAST, r.id ASC`;
+    if (sort.length === 0) return sql`sort_title COLLATE "C" ASC NULLS LAST, r.id ASC`;
 
     if (!Number.isSafeInteger(userId)) throw new BadRequestException('Invalid userId for collapse order');
     const safeUserId = String(Math.trunc(userId));
@@ -1485,13 +1503,13 @@ export class BookQueryBuilder {
       }
       switch (field) {
         case 'title':
-          parts.push(`sort_title ${D} NULLS LAST`);
+          parts.push(`sort_title COLLATE "C" ${D} NULLS LAST`);
           break;
         // sort_series is NULL for standalone books, so series stacks lead in both directions
         // and the standalones that follow are ordered by title.
         case 'series':
-          parts.push(`sort_series ${D} NULLS LAST`);
-          parts.push(`sort_title ${D} NULLS LAST`);
+          parts.push(`sort_series COLLATE "C" ${D} NULLS LAST`);
+          parts.push(`sort_title COLLATE "C" ${D} NULLS LAST`);
           break;
         case 'addedAt':
           parts.push(`sort_added_at ${D} NULLS LAST`);
@@ -1502,12 +1520,9 @@ export class BookQueryBuilder {
           parts.push(`sort_collection_position ${D} NULLS LAST`);
           break;
         case 'seriesIndex':
-          parts.push(`${seriesOrderRankSql('series_unit', 'series_index', D)} ${D}`);
-          parts.push(`${seriesVolumeSortKeySql('series_volume_index')} ${D}`);
-          parts.push(`${seriesIndexSortKeySql('series_index')} ${D} NULLS LAST`);
-          parts.push(`series_index COLLATE "C" ${D} NULLS LAST`);
+          parts.push(seriesIndexOrderBySql(null, D));
           if (!sort.some((s) => s.field === 'series')) {
-            parts.push(`sort_title ${D} NULLS LAST`);
+            parts.push(`sort_title COLLATE "C" ${D} NULLS LAST`);
           }
           break;
         case 'publishedYear':
@@ -1584,7 +1599,7 @@ export class BookQueryBuilder {
           break;
       }
     }
-    if (parts.length === 0) parts.push('sort_title ASC NULLS LAST');
+    if (parts.length === 0) parts.push('sort_title COLLATE "C" ASC NULLS LAST');
     parts.push('r.id ASC');
     return sql.join(
       parts.map((part) => (typeof part === 'string' ? sql.raw(part) : part)),

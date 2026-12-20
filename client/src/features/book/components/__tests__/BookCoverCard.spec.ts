@@ -71,8 +71,16 @@ function mountCard(book: BookCard, coverAspectRatio: '2/3' | '1/1' = '2/3', cove
   })
 }
 
-const { cardOverlays, formatBadgeStyle, bookSpineOverlay, bookShadowStrength, gridCardPrimaryLabel, gridCardSecondaryLabel, cardInfoMode } =
-  useDisplaySettings()
+const {
+  cardOverlays,
+  formatBadgeStyle,
+  bookSpineOverlay,
+  bookShadowStrength,
+  gridCardPrimaryLabel,
+  gridCardSecondaryLabel,
+  cardInfoMode,
+  bookCardPrimaryAction,
+} = useDisplaySettings()
 
 beforeEach(() => {
   routerPushMock.mockClear()
@@ -87,6 +95,7 @@ afterEach(() => {
   gridCardPrimaryLabel.value = 'hidden'
   gridCardSecondaryLabel.value = 'hidden'
   cardInfoMode.value = 'hover-overlay'
+  bookCardPrimaryAction.value = 'read'
 })
 
 const missingBook: BookCard = {
@@ -363,6 +372,26 @@ describe('BookCoverCard - present state', () => {
     expect(wrapper.get('[data-testid="grid-card-primary-action"]').attributes('aria-label')).toBe('Continue reading')
   })
 
+  it('switches the hover button to Peek when the preference changes', async () => {
+    activateI18nLocale('en')
+    const wrapper = mountCard({ ...presentBook, readingProgress: 20 })
+    const action = wrapper.get('[data-testid="grid-card-primary-action"]')
+
+    bookCardPrimaryAction.value = 'peek'
+    await nextTick()
+
+    expect(action.attributes('aria-label')).toBe('Peek without saving progress')
+    expect(action.get('[data-testid="grid-card-primary-label"]').text()).toBe('Peek')
+    expect(action.get('[data-testid="grid-card-primary-progress-label"]').text()).toBe('20%')
+    await action.trigger('click')
+
+    expect(routerPushMock).toHaveBeenCalledExactlyOnceWith({
+      name: 'reader',
+      params: { bookId: 2, fileId: 10 },
+      query: { format: 'epub', mode: 'peek' },
+    })
+  })
+
   it.each(['hover-overlay', 'below-cover'] as const)('distinguishes the Finished status from the Read action in %s mode', async (mode) => {
     activateI18nLocale('en')
     cardInfoMode.value = mode
@@ -392,7 +421,8 @@ describe('BookCoverCard - present state', () => {
     expect(action.get('[data-testid="grid-card-primary-progress"]').attributes('style')).toContain('width: 42%')
   })
 
-  it('offers book details as the main action when no file can be opened', async () => {
+  it.each(['read', 'peek'] as const)('offers book details when no file can be opened and the preference is %s', async (preference) => {
+    bookCardPrimaryAction.value = preference
     const wrapper = mountCard(missingBook)
     const action = wrapper.get('[data-testid="grid-card-primary-action"]')
 
@@ -837,7 +867,8 @@ describe('BookCoverCard - opening in a new tab', () => {
     expect(openSpy).not.toHaveBeenCalled()
   })
 
-  it('opens the reader in a new tab from the main action on Ctrl+click', async () => {
+  it.each(['read', 'peek'] as const)('opens the %s action in a new tab on Ctrl+click', async (preference) => {
+    bookCardPrimaryAction.value = preference
     const wrapper = mountCard(presentBook)
 
     await wrapper.get('[data-testid="grid-card-primary-action"]').trigger('click', { ctrlKey: true })
@@ -845,7 +876,7 @@ describe('BookCoverCard - opening in a new tab', () => {
     expect(routerResolveMock).toHaveBeenCalledWith({
       name: 'reader',
       params: { bookId: 2, fileId: 10 },
-      query: { format: 'epub' },
+      query: preference === 'peek' ? { format: 'epub', mode: 'peek' } : { format: 'epub' },
     })
     expect(openSpy).toHaveBeenCalledTimes(1)
   })
@@ -914,5 +945,97 @@ describe('BookCoverCard - opening in a new tab', () => {
 
       expect(wrapper.get('[data-testid="grid-card-label-primary"]').element.tagName).toBe('BUTTON')
     })
+  })
+
+  describe('in a grid that names its books itself', () => {
+    const mountOwn = (book: BookCard, props: Record<string, unknown> = {}) =>
+      mount(BookCoverCard, {
+        props: { book, ownCaption: true, ...props },
+        slots: {
+          caption:
+            '<template #caption="{ to, open }"><button data-test="caption" :data-to="JSON.stringify(to)" @click="open">December</button></template>',
+          badge: '<span data-test="badge">Special</span>',
+        },
+        global: { ...globalStubs, provide: { [COVER_ASPECT_RATIO_KEY as symbol]: ref('2/3') } },
+      })
+
+    it('shows that caption and badge, and no series position', async () => {
+      cardOverlays.value = ['series-position']
+      const wrapper = mountOwn({ ...presentBook, seriesId: 5, seriesName: 'Weekly', seriesIndex: '57' })
+      expect(wrapper.get('[data-test="caption"]').attributes('data-to')).toBe(JSON.stringify(detailsLocation))
+      expect(wrapper.find('[data-test="badge"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="card-series-position"]').exists()).toBe(false)
+      await wrapper.get('[data-test="caption"]').trigger('click')
+      expect(routerPushMock).toHaveBeenCalledWith(detailsLocation)
+    })
+
+    it('makes room for the selection mark', () => {
+      expect(mountOwn(presentBook, { selectionMode: true }).find('[data-test="badge"]').exists()).toBe(false)
+    })
+  })
+
+  it('links a magazine issue to its magazine', () => {
+    cardInfoMode.value = 'below-cover'
+    gridCardPrimaryLabel.value = 'series-title'
+    const seriesMemberships = [
+      { seriesId: 5, seriesName: 'Weekly', seriesIndex: '57', kind: 'periodical' },
+    ] as unknown as BookCard['seriesMemberships']
+    const wrapper = mount(BookCoverCard, {
+      props: { book: { ...presentBook, seriesId: 5, seriesName: 'Weekly', seriesMemberships }, showLabel: true },
+      global: { ...globalStubs, provide: { [COVER_ASPECT_RATIO_KEY as symbol]: ref('2/3') } },
+    })
+    const targets = wrapper.findAllComponents(RouterLinkStub).map((link) => link.props('to'))
+    expect(targets).toContainEqual({ name: 'magazine-detail', params: { seriesId: 5 }, query: { from: '/' } })
+  })
+})
+
+describe('BookCoverCard - Peek', () => {
+  const peekRoute = (fileId: number, format: string) => ({ name: 'reader', params: { bookId: 2, fileId }, query: { format, mode: 'peek' } })
+  const peekTriggers = (wrapper: ReturnType<typeof mountCard>) => wrapper.findAll('[data-testid="book-menu-peek"]')
+
+  beforeEach(() => {
+    activateI18nLocale('en')
+  })
+
+  it('gives Peek its own submenu of every format the reader opens, the audiobook included', async () => {
+    const wrapper = mountCard({
+      ...presentBook,
+      files: [
+        { id: 10, format: 'epub', role: 'primary', sizeBytes: null },
+        { id: 11, format: 'pdf', role: 'content', sizeBytes: null },
+        { id: 12, format: 'm4b', role: 'content', sizeBytes: null },
+      ],
+    })
+
+    const trigger = peekTriggers(wrapper)[0]!
+    const submenu = trigger.element.parentElement!
+    expect(submenu.textContent).toContain('EPUB e-book')
+    expect(submenu.textContent).toContain('PDF document')
+    expect(submenu.textContent).toContain('Audiobook')
+    expect(wrapper.get('[data-testid="book-menu-read"]').element.parentElement!.textContent).not.toContain('Peek')
+
+    const items = [...submenu.querySelectorAll('[data-test="dropdown-item"]')] as HTMLElement[]
+    items.find((item) => item.textContent?.includes('PDF document'))!.click()
+    expect(routerPushMock).toHaveBeenCalledWith(peekRoute(11, 'pdf'))
+    items.find((item) => item.textContent?.includes('Audiobook'))!.click()
+    expect(routerPushMock).toHaveBeenCalledWith(peekRoute(12, 'm4b'))
+  })
+
+  it('is a plain item that peeks the only format', async () => {
+    const wrapper = mountCard(presentBook)
+
+    const item = peekTriggers(wrapper)[0]!
+    expect(item.attributes('data-test')).toBe('dropdown-item')
+    await item.trigger('click')
+    expect(routerPushMock).toHaveBeenCalledWith(peekRoute(10, 'epub'))
+  })
+
+  it('peeks an audiobook alone from a plain item', async () => {
+    const wrapper = mountCard({ ...presentBook, files: [{ id: 10, format: 'm4b', role: 'primary', sizeBytes: null }] })
+
+    const item = peekTriggers(wrapper)[0]!
+    expect(item.attributes('data-test')).toBe('dropdown-item')
+    await item.trigger('click')
+    expect(routerPushMock).toHaveBeenCalledWith(peekRoute(10, 'm4b'))
   })
 })

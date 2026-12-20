@@ -1,6 +1,6 @@
 import { EPUB_BOOK_FILE_WRITE_FIELDS } from '@bookorbit/types';
 import { XMLParser, XMLBuilder } from 'fast-xml-parser';
-import type { BookWritePayload, BookWritePayloadKey } from '../../interfaces/book-write-payload.interface';
+import { type BookWritePayload, type BookWritePayloadKey, publishedDateText } from '../../interfaces/book-write-payload.interface';
 import { EPUB_PROVIDER_IDENTIFIER_SCHEMES } from '../../file-write.constants';
 import { BOOKORBIT_NS_PREFIX as APP_WRITE_NAMESPACE, BOOKORBIT_NS_URI as APP_NS_URI } from '../shared/bookorbit-ns';
 import { resolveFieldsWritten } from '../shared/resolve-fields-written';
@@ -102,7 +102,7 @@ function childTag(parentTag: string, name: string): string {
 
 // Writes the values the file does not hold yet, in front of the ones it does.
 function buildFreshMetadata(
-  { missing: payload, movedTitle, movedAuthors }: ReconciledMetadata,
+  { missing: payload, movedTitle, movedAuthors, sortTitle }: ReconciledMetadata,
   epubVersion: 3 | 2,
   metaTag: string,
   mintId: (base: string) => string,
@@ -115,9 +115,16 @@ function buildFreshMetadata(
       const id = mintId(MAIN_TITLE_ID);
       nodes.push(makeTextNode('dc:title', payload.title, { '@_id': id }));
       nodes.push(makeTextNode(metaTag, 'main', { '@_refines': `#${id}`, '@_property': 'title-type' }));
+      if (sortTitle.newTitleRefinement) {
+        nodes.push(makeTextNode(metaTag, sortTitle.newTitleRefinement, { '@_refines': `#${id}`, '@_property': 'file-as' }));
+      }
     } else {
       nodes.push(makeTextNode('dc:title', payload.title));
     }
+  }
+
+  if (sortTitle.calibreMeta) {
+    nodes.push(makeEmptyNode(metaTag, { '@_name': 'calibre:title_sort', '@_content': sortTitle.calibreMeta }));
   }
 
   // subtitle (EPUB3 as second dc:title, EPUB2 as bookorbit:subtitle meta)
@@ -311,11 +318,14 @@ export function build(opfXml: string, payload: BookWritePayload): { newOpfXml: s
   if (!metadata) throw new Error('Cannot find <metadata> element in OPF');
 
   const metaTag = childTag(metadata.tag, 'meta');
+  // Only a title that has to be given an id asks for one before the reconciled nodes are known.
+  let idForTitle: ((base: string) => string) | undefined;
   const reconciled = reconcileMetadata(metadata.children, payload, {
     epubVersion,
     uniqueIdentifierId: getUniqueIdentifierRef(pkgAttrs),
     metaTag,
     ancestorAttrs: [getNodeAttrs(metadata.node), pkgAttrs],
+    mintId: (base) => (idForTitle ??= createIdMinter([...pkgContent.filter((node) => node !== metadata.node), ...metadata.children]))(base),
   });
   const { kept, movedTitle, movedAuthors } = reconciled;
   const mintId = createIdMinter([
@@ -340,14 +350,16 @@ export function build(opfXml: string, payload: BookWritePayload): { newOpfXml: s
     .filter((entry) => entry.value !== null && entry.value !== undefined)
     .map((entry) => `customMetadata:${entry.key}`);
 
-  return { newOpfXml, fieldsWritten: [...resolveFieldsWritten(payload, EPUB_WRITABLE_FIELDS), ...customFieldsWritten] };
+  const fieldsWritten = resolveFieldsWritten(payload, EPUB_WRITABLE_FIELDS).filter((field) => field !== 'sortTitle' || reconciled.sortTitle.written);
+  return { newOpfXml, fieldsWritten: [...fieldsWritten, ...customFieldsWritten] };
 }
 
 type EpubProviderIdentifierKey = keyof typeof EPUB_PROVIDER_IDENTIFIER_SCHEMES;
 const EPUB_PROVIDER_IDENTIFIER_KEYS = Object.keys(EPUB_PROVIDER_IDENTIFIER_SCHEMES) as EpubProviderIdentifierKey[];
 
 function resolvePublicationDate(payload: BookWritePayload): string | null {
-  if (payload.publishedDate != null && payload.publishedDate !== '') return payload.publishedDate;
+  const date = publishedDateText(payload);
+  if (date) return date;
   if (payload.publishedYear != null) return `${payload.publishedYear}-01-01`;
   return null;
 }

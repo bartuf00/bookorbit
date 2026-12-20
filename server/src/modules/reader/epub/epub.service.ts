@@ -372,6 +372,7 @@ export class EpubService {
     const playlist = await this.cachedPlaylist(cached, resolved.absolutePath, bookId, resolved.fileId);
     const resource = playlist.resources.find((item) => item.href === requestedPath);
     if (!resource) throw new NotFoundException(`Media-overlay resource not in playlist: ${requestedPath}`);
+    if (resource.size === 0) throw new NotFoundException(`Media-overlay resource has no audio data: ${requestedPath}`);
 
     const zip = await unzipper.Open.file(resolved.absolutePath);
     const entry = findEpubZipEntry(zip.files, resource.href);
@@ -438,6 +439,9 @@ export class EpubService {
     const libraryId = await this.bookReadService.findLibraryIdByBookId(bookId);
     if (libraryId === null) throw new NotFoundException(`Book ${bookId} not found`);
     await this.libraryService.verifyAccess(user, libraryId);
+    if (!user.isSuperuser && user.contentFilters && !(await this.bookReadService.checkBookPassesContentFilters(bookId, user.contentFilters))) {
+      throw new NotFoundException(`Book ${bookId} not found`);
+    }
 
     if (fileId != null) {
       const file = await this.bookReadService.findFileById(fileId);

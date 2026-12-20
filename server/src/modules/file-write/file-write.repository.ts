@@ -296,10 +296,13 @@ export class FileWriteRepository {
 
     return {
       title: meta.title,
+      sortTitle: meta.sortTitle?.trim() || meta.title?.trim() || null,
+      sortTitleSource: meta.sortTitleSource,
       subtitle: meta.subtitle,
       description: meta.description,
       publisher: meta.publisher,
       publishedDate: meta.publishedDate,
+      publishedDatePrecision: meta.publishedDatePrecision,
       publishedYear: meta.publishedYear,
       language: meta.language,
       pageCount: typeof meta.pageCount === 'number' && meta.pageCount > 0 ? meta.pageCount : null,

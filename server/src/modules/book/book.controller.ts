@@ -2,6 +2,7 @@ import {
   BadRequestException,
   Body,
   Controller,
+  DefaultValuePipe,
   Delete,
   ForbiddenException,
   Get,
@@ -12,6 +13,7 @@ import {
   Logger,
   NotFoundException,
   Param,
+  ParseBoolPipe,
   ParseIntPipe,
   Patch,
   Post,
@@ -29,7 +31,7 @@ import { CurrentUser } from '../../common/decorators/current-user.decorator';
 import { SaveCawpileDto } from '../../common/dto/save-cawpile.dto';
 import { RequirePermission } from '../../common/decorators/require-permission.decorator';
 import { contentDispositionHeader } from '../../common/utils/content-disposition.utils';
-import { fileValidators, planFileResponse, type FileConditionalHeaders } from '../../common/utils/file-range.utils';
+import { sendFileResponse } from '../../common/utils/file-range-response.utils';
 import { sanitizeLogValue } from '../../common/utils/log-sanitize.utils';
 import { Auditable } from '../../common/decorators/auditable.decorator';
 import { ForbidPermission } from '../../common/decorators/forbid-permission.decorator';
@@ -57,7 +59,7 @@ import { UpsertAudioProgressDto } from './dto/upsert-audio-progress.dto';
 import { UpdateBookMetadataAndLocksDto } from './dto/update-book-metadata-and-locks.dto';
 import { UpdateBookMetadataDto } from './dto/update-book-metadata.dto';
 import { UpdateBookAddedAtDto } from './dto/update-book-added-at.dto';
-import { CoverImageQueryDto, CoverReadQueryDto } from './dto/cover-read-query.dto';
+import { CoverImageQueryDto, ThumbnailQueryDto } from './dto/cover-read-query.dto';
 import { ReExtractCoverQueryDto } from './dto/re-extract-cover-query.dto';
 import { UpdatePersonalNoteDto } from './dto/update-personal-note.dto';
 import { UpdatePersonalRatingDto } from './dto/update-personal-rating.dto';
@@ -161,8 +163,12 @@ export class BookController {
 
   @Post('query')
   @KeyReadSafe()
-  globalQuery(@Body(BookQueryPipe) query: BookQuery, @CurrentUser() user: RequestUser) {
-    return this.bookService.globalQuery(user, query);
+  globalQuery(
+    @Body(BookQueryPipe) query: BookQuery,
+    @CurrentUser() user: RequestUser,
+    @Query('matchAllTerms', new DefaultValuePipe(false), ParseBoolPipe) matchAllTerms: boolean,
+  ) {
+    return this.bookService.globalQuery(user, query, matchAllTerms);
   }
 
   @Post('bulk-refresh-metadata')
@@ -196,6 +202,23 @@ export class BookController {
         action: AuditAction.BookBulkCoverReextract,
         resource: AuditResource.Book,
         description: (count) => `Bulk re-extracted covers for ${count} book${count !== 1 ? 's' : ''}`,
+      },
+    });
+  }
+
+  @Post('bulk-reset-sort-title')
+  @RequirePermission(Permission.LibraryEditMetadata)
+  @ForbidPermission(Permission.DemoRestricted, 'Demo-restricted account cannot perform bulk edits')
+  async bulkResetSortTitle(@Body() dto: BulkBookIdsDto, @CurrentUser() user: RequestUser, @Res() reply: FastifyReply) {
+    const ids = await this.bookService.resolveSelectionToIds(dto, user, 'editor');
+    await this.bulkRuns.startAndStream(reply, {
+      kind: 'book-reset-sort-title',
+      subjectIds: ids,
+      actor: user,
+      audit: {
+        action: AuditAction.BookBulkResetSortTitle,
+        resource: AuditResource.Book,
+        description: (count) => `Bulk reset sort titles for ${count} book${count !== 1 ? 's' : ''}`,
       },
     });
   }
@@ -379,10 +402,14 @@ export class BookController {
     @Param('id', ParseIntPipe) id: number,
     @CurrentUser() user: RequestUser,
     @Res() reply: FastifyReply,
-    @Query() query: CoverReadQueryDto = {},
+    @Query() query: ThumbnailQueryDto = {},
     @Headers('if-none-match') ifNoneMatch?: string,
   ) {
-    const thumbnailPath = await this.bookService.getThumbnailPath(id, user, { medium: query.medium, strict: query.strict });
+    const thumbnailPath = await this.bookService.getThumbnailPath(id, user, {
+      medium: query.medium,
+      strict: query.strict,
+      preferredMediaKind: query.preferredMediaKind,
+    });
     if (!thumbnailPath) throw new NotFoundException(`No thumbnail for book ${id}`);
 
     const { mtimeMs } = await stat(thumbnailPath);
@@ -418,7 +445,7 @@ export class BookController {
 
     reply.header('Content-Disposition', contentDispositionHeader('inline', file.originalFilename, 'download'));
     reply.type(resolveBookMimeType(file.format));
-    this.sendBookFile(reply, { id: fileId, path: file.path, size: file.size, mtimeMs: file.mtimeMs }, { range: rangeHeader, ifRange, ifNoneMatch });
+    sendFileResponse(reply, { id: fileId, path: file.path, size: file.size, mtimeMs: file.mtimeMs }, { range: rangeHeader, ifRange, ifNoneMatch });
   }
 
   @Get('files/:fileId/download')
@@ -447,7 +474,7 @@ export class BookController {
 
       reply.header('Content-Disposition', contentDispositionHeader('attachment', filename, 'download'));
       reply.type(mimeType);
-      this.sendBookFile(reply, { id: fileId, path, size, mtimeMs }, { range: rangeHeader, ifRange, ifNoneMatch });
+      sendFileResponse(reply, { id: fileId, path, size, mtimeMs }, { range: rangeHeader, ifRange, ifNoneMatch });
       this.logger.log(
         `[${event}] [end] fileId=${fileId} userId=${user.id} durationMs=${Date.now() - startedAt} sizeBytes=${size} - download file completed`,
       );
@@ -881,38 +908,6 @@ export class BookController {
   @Get(':id')
   getDetail(@Param('id', ParseIntPipe) id: number, @CurrentUser() user: RequestUser, @Query('deferReadAloudSync') deferReadAloudSync?: string) {
     return this.bookService.getDetail(id, user, { deferReadAloudSync: deferReadAloudSync === 'true' });
-  }
-
-  private sendBookFile(
-    reply: FastifyReply,
-    file: { id: number; path: string; size: number; mtimeMs: number },
-    conditionalHeaders: FileConditionalHeaders,
-  ): void {
-    const validators = fileValidators(file);
-    reply.header('Accept-Ranges', 'bytes');
-    reply.header('ETag', validators.etag);
-    reply.header('Last-Modified', validators.lastModified);
-    reply.header('Cache-Control', 'private, no-cache');
-
-    const plan = planFileResponse(file.size, validators, conditionalHeaders);
-    switch (plan.kind) {
-      case 'not-modified':
-        reply.status(304).send();
-        return;
-      case 'unsatisfiable':
-        reply.status(416).header('Content-Range', `bytes */${file.size}`).send();
-        return;
-      case 'partial':
-        reply.status(206);
-        reply.header('Content-Range', `bytes ${plan.start}-${plan.end}/${file.size}`);
-        reply.header('Content-Length', plan.end - plan.start + 1);
-        reply.send(createReadStream(file.path, { start: plan.start, end: plan.end }));
-        return;
-      case 'full':
-        reply.header('Content-Length', file.size);
-        reply.send(createReadStream(file.path));
-        return;
-    }
   }
 
   private parseBookIdsQuery(raw: string | undefined): number[] {
